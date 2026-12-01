@@ -17,8 +17,9 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use mqtt_bridge_kit::{
-    CommandCall, CommandClass, CommandSpec, DeviceDriver, DriverInfo, FailureClass, Feedback, LinkContext, LinkError, LinkHandle, OpError,
-    PropertyFailure, PropertyMap, Reporter, Scope, TargetState, Timing, Value, Writes,
+    AnswerObserver, CommandCall, CommandClass, CommandSpec, ContextualState, DeviceDriver, DriverInfo, FailureClass, Feedback, FieldOrder,
+    LinkContext, LinkError, LinkHandle, OpError, PropertyFailure, PropertyMap, Reporter, RequestContext, Scope, TargetState, Timing, Value,
+    Writes,
 };
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -96,6 +97,8 @@ pub struct Coolmaster {
     passed_over: BTreeSet<String>,
     /// The units the full listings have named, for telling one gone (see [`Coolmaster::gone`]).
     known: BTreeMap<String, Known>,
+    /// Source order for physical Mode samples, including the reconnect proof.
+    mode_sequence: u64,
     /// When this driver began: a power-loss episode the previous run left open is counted from here.
     started: Instant,
     /// Whether the previous run's retained State has seeded `known` (see [`Coolmaster::seed`]), once.
@@ -123,6 +126,49 @@ struct Known {
     /// The episode was left open by the previous run (the retained State said `"powered": false`),
     /// so `lost_since` is the restart, not an omission seen here.
     since_restart: bool,
+    mode: Option<(Value, FieldOrder)>,
+}
+
+#[derive(Default)]
+struct ModeAnswers {
+    targets: BTreeMap<String, ModeAnswer>,
+}
+
+struct ModeAnswer {
+    id: String,
+    changed: bool,
+}
+
+impl AnswerObserver for ModeAnswers {
+    fn answered_fields(&self) -> &[&str] {
+        &[protocol::OPERATION_MODE]
+    }
+
+    fn on_answer(&mut self, target: &str, answered: &[(&str, &str)]) {
+        if let Some((_, id)) = answered.iter().find(|(field, _)| *field == protocol::OPERATION_MODE) {
+            self.targets.insert(target.to_owned(), ModeAnswer { id: (*id).to_owned(), changed: false });
+        }
+    }
+
+    fn on_merge(&mut self, target: &str, changed_fields: &[&str]) -> bool {
+        if changed_fields.contains(&protocol::OPERATION_MODE) {
+            if let Some(answer) = self.targets.get_mut(target) {
+                return !std::mem::replace(&mut answer.changed, true);
+            }
+        }
+        false
+    }
+
+    fn on_target_reset(&mut self, target: &str) {
+        self.targets.remove(target);
+    }
+
+    fn format_state_properties(&self, target: &str) -> Vec<(String, String)> {
+        self.targets.get(target).map_or_else(Vec::new, |answer| {
+            let document = json!({ (protocol::OPERATION_MODE): { "id": answer.id, "changed": answer.changed } });
+            vec![("answered-requests".to_owned(), document.to_string())]
+        })
+    }
 }
 
 /// What a listing says about the units' power ([`Coolmaster::observe`]).
@@ -167,6 +213,7 @@ impl Coolmaster {
             operation_bound: info().timing.operation,
             passed_over: BTreeSet::new(),
             known: BTreeMap::new(),
+            mode_sequence: 0,
             started: Instant::now(),
             seeded: false,
             scales: BTreeMap::new(),
@@ -182,6 +229,29 @@ impl Coolmaster {
 
     fn report(&self) -> Option<&Reporter> {
         self.handle.as_ref().map(LinkHandle::report)
+    }
+
+    fn stamp_mode(&mut self, state: TargetState) -> ContextualState {
+        let mode = &state.values[protocol::OPERATION_MODE];
+        self.mode_sequence += 1;
+        let sample_seq = self.mode_sequence;
+        let known = self.known.entry(state.target.clone()).or_default();
+        let change_seq = match &known.mode {
+            Some((previous, stamp)) if previous == mode => stamp.change_seq,
+            _ => sample_seq,
+        };
+        let order = FieldOrder { sample_seq, change_seq };
+        known.mode = Some((mode.clone(), order));
+        let context = RequestContext::default().with_field_order(BTreeMap::from([(protocol::OPERATION_MODE.to_owned(), order)]));
+        ContextualState { state, context }
+    }
+
+    fn report_states(&self, states: Vec<ContextualState>) {
+        if let Some(report) = self.report() {
+            for ContextualState { state, context } in states {
+                report.state_with_context(&state.target, state.values, false, &context);
+            }
+        }
     }
 
     /// What a listing (`full`: of every unit) says about the units' power. A unit the CoolMaster
@@ -406,14 +476,10 @@ impl Coolmaster {
             return;
         }
         // WAIT: coolmaster-read-back
-        let read = tokio::time::timeout(budget, self.read_state(Scope::Target(unit.to_owned()))).await;
+        let read = tokio::time::timeout(budget, self.read_state_with_context(Scope::Target(unit.to_owned()))).await;
         let lost = match read {
             Ok(Ok(states)) => {
-                if let Some(report) = self.report() {
-                    for state in states {
-                        report.state(&state.target, state.values, false);
-                    }
-                }
+                self.report_states(states);
                 return;
             }
             Ok(Err(OpError::Link(e))) => e.reason().to_owned(),
@@ -467,6 +533,10 @@ impl DeviceDriver for Coolmaster {
         info()
     }
 
+    fn answer_observer(&self) -> Option<Box<dyn AnswerObserver>> {
+        Some(Box::<ModeAnswers>::default())
+    }
+
     /// A TCP connection, up to the CoolMaster's first `>` prompt.
     async fn connect(&mut self, ctx: &mut LinkContext) -> Result<(), LinkError> {
         self.link = None;
@@ -497,13 +567,17 @@ impl DeviceDriver for Coolmaster {
         self.handle = None;
     }
 
+    async fn read_state(&mut self, scope: Scope) -> Result<Vec<TargetState>, OpError> {
+        Ok(self.read_state_with_context(scope).await?.into_iter().map(|sample| sample.state).collect())
+    }
+
     /// `ls2`: every unit (`Scope::All`, and `Scope::Any`), or one. A line that cannot be used costs
     /// only its own unit; a listing with no usable line is `Unusable`. What the listing says of the
     /// units' power ([`Coolmaster::observe`]) is reported here: a unit that lost its power keeps
     /// its State, marked `"powered": false`, with one `unit_lost_power` Event and WARN; one whose
     /// power is back gets its fresh State first, then one `unit_power_restored` Event and an INFO;
     /// a ghost (never established) is retracted quietly.
-    async fn read_state(&mut self, scope: Scope) -> Result<Vec<TargetState>, OpError> {
+    async fn read_state_with_context(&mut self, scope: Scope) -> Result<Vec<ContextualState>, OpError> {
         let unit = match &scope {
             Scope::Target(unit) => Some(unit.as_str()),
             Scope::All | Scope::Any => None,
@@ -516,13 +590,14 @@ impl DeviceDriver for Coolmaster {
         let seeded = self.seed();
         let mut observed = self.observe(&listing, unit.is_none());
         observed.restored.extend(seeded);
+        let states = listing.into_states().map(|states| states.into_iter().map(|state| self.stamp_mode(state)).collect::<Vec<_>>());
         if let Some(report) = self.report() {
             for Restored { unit, down, since_restart } in &observed.restored {
                 let down_for_ms = down.as_millis() as u64;
                 info!(kind = "unit_power_restored", unit = %unit, down_for_ms, since_restart, "A unit the CoolMaster had stopped listing is listed again: its power is back");
                 // Its fresh State (`powered: true`) goes first, then the Event.
-                if let Some(state) = listing.states.iter().find(|s| &s.target == unit) {
-                    report.state(unit, state.values.clone(), false);
+                if let Some(sample) = states.as_ref().ok().and_then(|states| states.iter().find(|s| &s.state.target == unit)) {
+                    report.state_with_context(unit, sample.state.values.clone(), false, &sample.context);
                 }
                 let mut event = json!({ "kind": "unit_power_restored", "target": unit, "down_for_ms": down_for_ms });
                 if *since_restart {
@@ -542,7 +617,7 @@ impl DeviceDriver for Coolmaster {
                 report.remove(unit);
             }
         }
-        listing.into_states()
+        states
     }
 
     /// A command per property, in the CoolMaster's order ([`protocol::plan`]). A property that
@@ -560,14 +635,8 @@ impl DeviceDriver for Coolmaster {
         let mut failed = Vec::new();
         let mut sent = false;
         if values.contains_key(protocol::TARGET_TEMPERATURE) && !self.scales.contains_key(target) && protocol::valid_unit(target) {
-            match self.read_state(Scope::Target(target.to_owned())).await {
-                Ok(states) => {
-                    if let Some(report) = self.report() {
-                        for state in states {
-                            report.state(&state.target, state.values, false);
-                        }
-                    }
-                }
+            match self.read_state_with_context(Scope::Target(target.to_owned())).await {
+                Ok(states) => self.report_states(states),
                 Err(OpError::Link(e)) => return Err(OpError::Link(e)),
                 Err(e) => debug!(unit = target, error = %e, "A unit's scale could not be read before its setpoint"),
             }

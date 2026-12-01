@@ -178,15 +178,13 @@ impl Harness {
         self.broker.send_with(&topic, value.to_string(), &request.options())
     }
 
-    /// The Store's `desire_many`: the target message, then each property topic, retained.
-    pub fn desire_many(&self, unit: &str, values: Value, request: Request) -> bool {
-        let sent = self.broker.send_with(&self.topics.desired_target(unit), values.to_string(), &request.options());
-        if let Value::Object(map) = &values {
-            for (property, value) in map {
-                self.desire(unit, property, value.clone(), request);
-            }
-        }
-        sent
+    /// The Store's non-retained target-level Desired.
+    pub fn desire_target(&self, unit: &str, values: Value, id: &str) -> bool {
+        self.broker.send_with(
+            &self.topics.desired_target(unit),
+            values.to_string(),
+            &SendOptions::default().expiry(30).user_property("request-id", id),
+        )
     }
 
     /// A command, as the Store sends it (never retained, 30 s expiry).

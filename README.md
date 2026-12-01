@@ -30,21 +30,16 @@ One process fronts one CoolMaster: the controller is the `{instance}`, an indoor
 | `{Root}/Status/{controller}` | bridge → Store | yes | `connecting` · `connected` · `unreachable` (plain text): the TCP link to the CoolMaster |
 | `{Root}/Version/{controller}` | bridge → Store | yes | `mqtt_ac 2.0.0` (plain text) |
 | `{Root}/State/{controller}/{unit}` | bridge → Store | yes | the unit document (below) |
-| `{Root}/Desired/{controller}/{unit}/{property}` | Store → bridge | yes; empty retracts | a JSON scalar: one property's requested value |
-| `{Root}/Desired/{controller}/{unit}` | Store → bridge | never | `{property: value, …}`: several at once |
+| `{Root}/Desired/{controller}/{unit}` | Store → bridge | no | one JSON object containing one or more settings, 30 s message expiry, and a `request-id` user property |
 | `{Root}/Command/{controller}` | Store → bridge | never; 30 s expiry | `{"target": unit, "command": "ResetFilter"}`; the standard `refresh` and `assume` |
 | `{Root}/Config/{controller}/{unit}` | Store → bridge | yes | accepted; the CoolMaster needs no setup per unit |
 | `{Root}/Event/{controller}` | bridge → Store | no | `{"kind": "unit_lost_power", "target": unit}`, `{"kind": "unit_power_restored", "target": unit, "down_for_ms": N}` (plus `"since_restart": true` when the loss began before a restart of the bridge); replies to commands that ask for one (`"kind": "reply"`) |
 | `{Root}/Error/{controller}` | bridge → Store | no | `{error, reason, target?, property?, command?}` |
 
-QoS 1 everywhere. The bridge takes both `Desired` forms. **The Store's S1 driver sends only the
-target-level form, not retained, with no message expiry and no `conflict`:** such a request made
-while the CoolMaster is down is held until it is back (no deadline), under `DeviceWins`, and one
-made while the bridge itself is down is lost. When the Store sends the per-property form, retained,
-with its `RequestExpiry` as the MQTT message expiry and its `OutageConflict` as the user property
-`conflict` (Store kit S2), the runtime also replays it after a bridge restart, drops it at its
-expiry, and decides an outage conflict against what the unit was before (a missing `conflict` is
-`DeviceWins`).
+QoS 1 everywhere. The Store sends one target-level Desired per accepting transaction. The runtime
+can hold a received packet while the CoolMaster link is down, until its MQTT expiry. The broker
+does not keep the packet for a bridge that is offline. The runtime still accepts legacy property
+topics as independent requests. Send a target-level Desired once.
 
 ### The unit document (`State`)
 
@@ -67,6 +62,12 @@ v1's field names and value strings, so the Store's driver maps them as it did:
 | `filter_change` | `true` when the filter wants changing |
 | `demand` | `true` / `false` |
 | `powered` | `true` in every document read from the CoolMaster; `false` once the unit has lost its power (below) |
+
+For a Mode request on a known unit, a post-outcome read can attach the MQTT v5 user property
+`answered-requests` to State. Its JSON value is
+`{"operation_mode":{"id":"<64 lowercase hex digits>","changed":false}}`. The id comes from the
+Desired packet. A later physical Mode transition changes `changed` to `true` for that id, including
+on the first read after a device reconnect.
 
 **A unit the CoolMaster stops listing has lost its power** (owner, 2026-10-09) — normal life, not a
 unit gone: its `State` is never retracted.
@@ -105,8 +106,9 @@ document's own vocabulary. A target-level write sends its properties together, i
 CoolMaster needs: **power on first**; then the mode, the setpoint and the fan speed (the mode decides
 whether the others apply); **power off last**. Each is one CoolMaster command (`on`/`off`,
 `cool`/`heat`/`dry`/`fan`/`auto`, `temp <unit> <t>`, `fspeed <unit> v|l|m|h|t|a`); the unit is read
-back afterwards (`ls2 <unit>`), so its `State` follows at once. The bridge polls every unit every 4 s
-(`ls2`).
+back afterwards (`ls2 <unit>`). For a modelled target, the runtime also reads after the write
+outcome to answer the request. Both exchanges are reads. The bridge polls every unit every
+four seconds (`ls2`) and uses those samples when the targeted reads yield no fresh State.
 
 ### The command
 
@@ -170,9 +172,9 @@ covered by its conformance suite; these cover the driver. Negative controls:
 | `mqtt_ac <name> <mqtt> <coolmaster> [--polling n]` | `--instance`, `--broker`, `--coolmaster`, `--root`, the runtime's timing options |
 | `Aircondition/` hard-coded | `--root` (default `Aircondition`) |
 | `Aircondition/Coolmaster/{ctrl}` `true`/`false` | `Status/{ctrl}` `connected` / `connecting` / `unreachable` |
-| `Command/{ctrl}`: `SetPower`, `TargetTemperature`, `SetMode`, `SetFanSpeed`, `ResetFilter` (`{"unit", "operation"}`) | `Desired/{ctrl}/{unit}[/{power \| target_temperature \| operation_mode \| fan_speed}]`; `Command` keeps only `ResetFilter` (`{"target", "command"}`) |
+| `Command/{ctrl}`: `SetPower`, `TargetTemperature`, `SetMode`, `SetFanSpeed`, `ResetFilter` (`{"unit", "operation"}`) | `Desired/{ctrl}/{unit}` with a JSON object of accepted settings; `Command` keeps only `ResetFilter` (`{"target", "command"}`) |
 | `Error/{ctrl}` retained, a bare string | not retained, `{error, reason, target, property?, command?}` |
-| a request while the CoolMaster is down: held only while the bridge runs | held (to its expiry, when the Store sends one); when the Store sends the retained per-property form (S2), also across a bridge restart, with the outage conflict rule |
+| a request while the CoolMaster is down: held only while the bridge runs | held until its MQTT expiry by the running bridge |
 | one bad `ls2` line failed the whole listing | it costs only its own unit |
 | `failure_code` a number: an alphanumeric code (`A3`) made the line unusable | a string, exactly as the CoolMaster prints it, or `null` |
 | `Version/{ctrl}` `mqtt_ac: 0.2.1 (built at …)` | `Version/{ctrl}` `mqtt_ac 2.0.0`, retained |

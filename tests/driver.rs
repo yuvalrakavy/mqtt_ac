@@ -9,10 +9,10 @@ use std::time::Duration;
 use serde_json::json;
 use support::*;
 
-/// A target-level `Desired` (the Store's `desire_many`) becomes the CoolMaster's commands, once,
-/// in the order it needs — power on first, then the mode, the setpoint and the fan speed — and the
-/// unit's `State` follows (the driver reads it back). The property copies the Store publishes
-/// after it are not applied again.
+const STORE_REQUEST_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A target-level Desired applies each physical write once, in CoolMaster order.
+/// The driver's read-back and RK's post-outcome Answer then read the unit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_target_level_desired_becomes_coolmaster_commands_in_order_and_state_follows() {
     let h = Harness::start("target").await;
@@ -20,7 +20,7 @@ async fn a_target_level_desired_becomes_coolmaster_commands_in_order_and_state_f
     assert_eq!(h.state("L1.001").unwrap()["power"], false);
     let before = h.coolmaster.commands().len();
     let values = json!({"fan_speed": "Low", "target_temperature": 24, "power": true, "operation_mode": "Heat"});
-    assert!(h.desire_many("L1.001", values, REQUEST));
+    assert!(h.desire_target("L1.001", values, STORE_REQUEST_ID));
     let followed = h
         .eventually(BOUND, |h| {
             h.state("L1.001").is_some_and(|s| {
@@ -29,10 +29,10 @@ async fn a_target_level_desired_becomes_coolmaster_commands_in_order_and_state_f
         })
         .await;
     assert!(followed, "the unit's State did not follow the request: {:?}; the commands: {:?}", h.state("L1.001"), h.coolmaster.commands());
-    h.settle(SETTLE).await;
+    assert!(h.eventually(BOUND, |h| h.coolmaster.commands_since(before).len() >= 6).await);
     assert_eq!(
         h.coolmaster.commands_since(before),
-        ["on L1.001", "heat L1.001", "temp L1.001 24.0", "fspeed L1.001 l", "ls2 L1.001"],
+        ["on L1.001", "heat L1.001", "temp L1.001 24.0", "fspeed L1.001 l", "ls2 L1.001", "ls2 L1.001"],
         "the request did not reach the CoolMaster once, in its order, and then a read-back"
     );
     assert!(h.errors().is_empty(), "{:?}", h.errors());
@@ -90,7 +90,7 @@ async fn a_rejected_value_is_an_error_and_the_rest_still_applies() {
     assert!(h.connected().await);
     let before = h.coolmaster.commands().len();
     // 40 °C: in the bridge's range, past the (stand-in) unit's 10–35.
-    assert!(h.desire_many("L1.002", json!({"target_temperature": 40, "power": false}), REQUEST));
+    assert!(h.desire_target("L1.002", json!({"target_temperature": 40, "power": false}), STORE_REQUEST_ID));
     assert!(
         h.eventually(BOUND, |h| !h.errors_for("L1.002", "target_temperature").is_empty()).await,
         "the refused setpoint got no Error: {:?}",
@@ -110,7 +110,8 @@ async fn a_rejected_value_is_an_error_and_the_rest_still_applies() {
         h.state("L1.002"),
         h.coolmaster.commands()
     );
-    assert_eq!(h.coolmaster.commands_since(before), ["temp L1.002 40.0", "off L1.002", "ls2 L1.002"]);
+    assert!(h.eventually(BOUND, |h| h.coolmaster.commands_since(before).len() >= 4).await);
+    assert_eq!(h.coolmaster.commands_since(before), ["temp L1.002 40.0", "off L1.002", "ls2 L1.002", "ls2 L1.002"]);
     assert_eq!(h.coolmaster.unit("L1.002").unwrap().setpoint, 24.0);
 
     let before = h.coolmaster.commands().len();
@@ -492,7 +493,7 @@ async fn a_stalled_read_back_keeps_a_partial_writes_outcome() {
     let h = Harness::start("rbpartial").await;
     assert!(h.connected().await);
     h.coolmaster.answer_once("ls2 L1.002", Answer::Gated);
-    assert!(h.desire_many("L1.002", json!({"target_temperature": 40, "power": false}), REQUEST));
+    assert!(h.desire_target("L1.002", json!({"target_temperature": 40, "power": false}), STORE_REQUEST_ID));
     assert!(
         h.eventually(BOUND, |h| h.errors_for("L1.002", "target_temperature").first().is_some_and(|e| e["reason"] == "rejected")).await,
         "the refused setpoint got no rejection: {:?}",
@@ -500,8 +501,8 @@ async fn a_stalled_read_back_keeps_a_partial_writes_outcome() {
     );
     assert!(h.eventually(BOUND, |h| h.coolmaster.served() == 2 && h.status().as_deref() == Some("connected")).await);
     h.settle(SETTLE).await;
-    let temps = h.coolmaster.commands().iter().filter(|c| c.starts_with("temp ")).count();
-    assert_eq!(temps, 1, "the write was applied again after its read-back stalled: {:?}", h.coolmaster.commands());
+    let writes: Vec<_> = h.coolmaster.commands().into_iter().filter(|c| !c.starts_with("ls2")).collect();
+    assert_eq!(writes, ["temp L1.002 40.0", "off L1.002"], "each physical write runs once, even across reconnect");
     assert!(h.errors_for("L1.002", "power").is_empty(), "the applied power-off was reported failed: {:?}", h.errors());
     assert!(!h.coolmaster.unit("L1.002").unwrap().power);
     assert!(h.stop().await);
@@ -563,22 +564,30 @@ async fn a_unit_in_fahrenheit_gets_its_setpoint_in_fahrenheit() {
     assert!(h.stop().await);
 }
 
-/// The request as the Store's S1 driver sends it today: one target-level `Desired`, not retained,
-/// with no message expiry and no `conflict`, and no property copies after it. It is applied.
+/// The Store's Desired carries a 30-second expiry and a request-id. Its Answer
+/// preserves the id and each physical write runs once.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stores_own_request_shape_is_applied() {
     let h = Harness::start("storeshape").await;
     assert!(h.connected().await);
     let before = h.coolmaster.commands().len();
-    let topic = h.topics.desired_target("L1.001");
-    assert!(h.broker.send_with(&topic, json!({"power": true, "operation_mode": "Heat"}).to_string(), &SendOptions::default()));
+    assert!(h.desire_target("L1.001", json!({"power": true, "operation_mode": "Heat"}), STORE_REQUEST_ID));
     assert!(
         h.eventually(BOUND, |h| h.state("L1.001").is_some_and(|s| s["power"] == true && s["operation_mode"] == "Heat")).await,
         "the Store's request was not applied: {:?}; the errors: {:?}",
         h.coolmaster.commands(),
         h.errors()
     );
-    assert_eq!(h.coolmaster.commands_since(before), ["on L1.001", "heat L1.001", "ls2 L1.001"]);
+    assert!(
+        h.eventually(BOUND, |h| h
+            .broker
+            .received_on(&h.topics.state("L1.001"))
+            .iter()
+            .any(|packet| packet.user_property("answered-requests").is_some_and(|answer| answer.contains(STORE_REQUEST_ID))))
+            .await,
+        "the post-outcome State carries the Store's request ID"
+    );
+    assert_eq!(h.coolmaster.commands_since(before), ["on L1.001", "heat L1.001", "ls2 L1.001", "ls2 L1.001"]);
     assert!(h.errors().is_empty(), "{:?}", h.errors());
     assert!(h.stop().await);
 }

@@ -32,7 +32,7 @@ cargo fmt                                                # rustfmt.toml: wide, l
 ```
 
 The runtime, `mqtt-test-broker` and `wait-lint` are git dependencies on tracing-init, pinned to one
-`rev` (69a42b9, `Cargo.toml`).
+`rev` (1eefcf1, `Cargo.toml`).
 
 ## Architecture
 
@@ -52,7 +52,10 @@ shutdown, the exit status), and logging. This crate keeps only the CoolMaster:
   prompt); `apply` passes over a property that fails on its own and sends the rest, returning
   `OpError::Partial` naming only the failed ones (each property is its own CoolMaster command,
   confirmed or refused alone, nothing rolled back), and a lost link ends it; each command is read
-  back (`ls2 <unit>`) so State follows at once. **A unit the CoolMaster stops listing has lost its
+  back (`ls2 <unit>`) so State follows promptly. For a modelled target, the runtime follows a
+  target-level Desired with a separate post-outcome read. The driver stamps every mode sample
+  before reporting it and preserves its sequence across reconnects. Its `AnswerObserver` attaches
+  Mode coverage to State via the `answered-requests` user property (see README). **A unit the CoolMaster stops listing has lost its
   power** (owner, 2026-10-09) and is never retracted (`observe`): after `GONE_AFTER` (2) usable
   full listings omit an *established* unit (named by at least `GONE_AFTER` usable full listings),
   its State says `"powered": false` (last values kept), one Event `unit_lost_power`, one WARN;
