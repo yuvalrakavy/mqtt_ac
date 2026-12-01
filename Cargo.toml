@@ -15,15 +15,15 @@ name = "mqtt_ac"
 path = "src/main.rs"
 
 [dependencies]
-mqtt-bridge-kit = { git = "https://github.com/yuvalrakavy/tracing-init.git", rev = "69a42b9" }
+mqtt-bridge-kit = { git = "https://github.com/yuvalrakavy/tracing-init.git", rev = "1eefcf1" }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "net", "time"] }
 tracing = "0.1"
 
 [dev-dependencies]
 # The fleet's test tools, from the same repository as the runtime (one revision for all).
-mqtt-test-broker = { git = "https://github.com/yuvalrakavy/tracing-init.git", rev = "69a42b9" }
-wait-lint = { git = "https://github.com/yuvalrakavy/tracing-init.git", rev = "69a42b9" }
+mqtt-test-broker = { git = "https://github.com/yuvalrakavy/tracing-init.git", rev = "1eefcf1" }
+wait-lint = { git = "https://github.com/yuvalrakavy/tracing-init.git", rev = "1eefcf1" }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 # The driver tests' log capture (tests/support/log.rs).
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

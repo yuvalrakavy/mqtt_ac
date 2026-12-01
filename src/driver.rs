@@ -605,8 +605,64 @@ impl DeviceDriver for Coolmaster {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/coolmaster.rs"]
+mod test_coolmaster;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // Open the emulator's transport directly so the test can inspect the stamp
+    // before the runtime folds it into State. Disconnect uses the real driver.
+    async fn attach_test_link(driver: &mut Coolmaster, emulator: &test_coolmaster::FakeCoolmaster) {
+        let stream = TcpStream::connect(&emulator.address).await.expect("connect to the CoolMaster emulator");
+        let mut link = BufReader::new(stream);
+        let mut prompt = Vec::new();
+        link.read_until(b'>', &mut prompt).await.expect("read the CoolMaster emulator's prompt");
+        assert_eq!(prompt, b">");
+        driver.link = Some(link);
+    }
+
+    async fn read_mode_stamp(driver: &mut Coolmaster, expected_mode: &str) -> Option<mqtt_bridge_kit::FieldOrder> {
+        let mut states = driver.read_state_with_context(Scope::Target("L1.001".to_owned())).await.expect("read the emulator's mode");
+        assert_eq!(states.len(), 1);
+        let sample = states.pop().unwrap();
+        assert_eq!(sample.state.values["operation_mode"], expected_mode);
+        sample.context.field_order().and_then(|order| order.get("operation_mode")).copied()
+    }
+
+    // holds: 2026-11-27-commanded-properties-c-coolmaster.md D2 and RK §1 Rule 3, key: source stamps across reconnect
+    #[tokio::test]
+    async fn mode_samples_advance_across_disconnect_and_reconnect() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let emulator = test_coolmaster::FakeCoolmaster::start().await;
+            let mut driver = Coolmaster::new(Address::parse(&emulator.address).unwrap());
+            attach_test_link(&mut driver, &emulator).await;
+            let first = read_mode_stamp(&mut driver, "Cool").await;
+            let repeat = read_mode_stamp(&mut driver, "Cool").await;
+            driver.disconnect().await;
+            attach_test_link(&mut driver, &emulator).await;
+            let reconnected = read_mode_stamp(&mut driver, "Cool").await;
+            emulator.change("L1.001", |unit| unit.mode = "Heat");
+            let changed = read_mode_stamp(&mut driver, "Heat").await;
+
+            let (Some(first), Some(repeat), Some(reconnected), Some(changed)) = (first, repeat, reconnected, changed) else {
+                panic!("D2 each physical Mode read carries a FieldOrder stamp before and after reconnect");
+            };
+            assert!(
+                first.sample_seq < repeat.sample_seq
+                    && repeat.sample_seq < reconnected.sample_seq
+                    && reconnected.sample_seq < changed.sample_seq,
+                "D2 every Mode sample advances order across reconnect"
+            );
+            assert_eq!(first.change_seq, repeat.change_seq, "D2 an equal Mode sample leaves change order alone");
+            assert_eq!(repeat.change_seq, reconnected.change_seq, "D2 reconnect does not create a Mode transition");
+            assert!(reconnected.change_seq < changed.change_seq, "D2 a physical Mode transition advances change order");
+        })
+        .await
+        .expect("the emulator supplied four observations within the deadline");
+    }
 
     #[test]
     fn the_address_defaults_to_port_10102() {
