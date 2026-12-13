@@ -73,6 +73,9 @@ shutdown, the exit status), and logging. This crate keeps only the CoolMaster:
   64-entry Event queue can displace them during an MQTT outage).
 - `src/main.rs` — the runtime's command line plus `--coolmaster` (a driver option, made required
   with `Bridge::require`; an address it cannot use is `Bridge::usage_error`, said by `usage_exit`).
+- `src/emulator.rs` & `src/bin/coolmaster-emulator.rs` — the shared CoolMaster protocol emulator core
+  and runnable loopback-only binary (`--listen 127.0.0.1:10102 --units <file> [--control <file>]`),
+  used by both the test suite (`tests/support/coolmaster.rs` re-exports it) and local dev runs.
 
 The runtime calls the driver one operation at a time, each under its deadline (an overrun is a lost
 link). The driver's one timeout of its own is the read-back after a command: within what the

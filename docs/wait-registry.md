@@ -39,6 +39,10 @@ waits on nothing but the CoolMaster, and the runtime's deadline bounds that.
 |---|---|---|---|
 | `coolmaster-io` | bounded | the CoolMaster, over TCP: a connect and its first prompt, or a command's write and its reply up to the next prompt | The runtime's deadline on the driver operation it is part of: `connect` (10 s, `--connect-timeout`) for the connect and its prompt; every other operation (10 s, `--operation-timeout`) for an `ls2`, or for an `apply`'s commands and its read-back together. On expiry the runtime drops the operation's future, mid-exchange if need be, takes it for a lost link — it calls `disconnect`, which drops the connection, holds the state requests, refuses the momentary ones — and reconnects at most once per retry interval (5 s). Nothing in the driver waits on the runtime, so the bound is the whole of it. A name lookup of the CoolMaster's host runs on the worker runtime's blocking pool, and is abandoned with it at the deadline (Bridge Runtime spec §4.2, §5). |
 | `coolmaster-read-back` | bounded | the read-back (`ls2 <unit>`) after a confirmed command or `apply` | What the operation has left of its bound (`--operation-timeout`, which `main` hands the driver), less a fifth of it, so the runtime's own deadline never falls inside it and the read-back can never replace the command's outcome. On expiry the exchange is cut midway: the driver drops the connection (its state unknown), reports the link lost through its `LinkHandle`, and returns the command's own outcome; the runtime then reconnects at its paced rate. With no time left, the read-back is skipped for the next poll. |
+| `emulator-state` | acyclic | the CoolMaster emulator's in-memory `std::sync::Mutex` (units, lines, answer rules, commands, connections) | Held only for synchronous in-memory reads/mutations; never held across an `.await` and never calls back into any waiter. |
+| `emulator-io` | acyclic | TCP bind, accept, and per-client socket reads/writes in the CoolMaster emulator (`src/emulator.rs`) | Driven by external TCP clients; `set_up(false)` and drop abort connection tasks directly without holding locks across I/O, and no emulator task waits on a client task. |
+| `emulator-gate` | acyclic | test-only `Answer::Gated` semaphore acquire and `Answer::Flood` stall in the emulator connection task | Driven by the test harness (`open_gate`) and aborted on `set_up(false)` or emulator drop. |
+| `emulator-shutdown` | acyclic | the standalone `coolmaster-emulator` binary's shutdown signals (SIGINT/SIGTERM) and tick timers (`tick()`) | Leaf binary waits only on OS signals and wall-clock intervals; no other task waits on it, and exit drops the emulator server cleanly. |
 
 ## Settings
 
@@ -53,4 +57,9 @@ not-waits = sleep, sleep_until, yield_now
 coolmaster-io src/driver.rs <Coolmaster as DeviceDriver>::connect
 coolmaster-io src/driver.rs Coolmaster::exchange_raw
 coolmaster-read-back src/driver.rs Coolmaster::read_back
+emulator-gate src/emulator.rs serve
+emulator-io src/emulator.rs FakeCoolmaster::start_on
+emulator-io src/emulator.rs serve
+emulator-shutdown src/bin/coolmaster-emulator.rs main
+emulator-state src/emulator.rs lock
 ```

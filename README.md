@@ -152,6 +152,35 @@ mqtt_ac --instance <controller> --broker <host[:port]> --coolmaster <host[:port]
 On the Pi it runs under systemd (`ac.service`, made from `ac_Template.service` by `install_to_pi`).
 SIGTERM and SIGINT stop it within its bound (`Active=false`, then DISCONNECT).
 
+## Running the CoolMaster emulator
+
+To develop or feed the Store without touching a real CoolMaster, run `coolmaster-emulator` on
+loopback (`127.0.0.1` only — non-loopback listen addresses are refused) and point `mqtt_ac` at it:
+
+```bash
+cargo build --release --target aarch64-apple-darwin
+./target/aarch64-apple-darwin/release/coolmaster-emulator \
+  --listen 127.0.0.1:10102 \
+  --units emulator/tlv-units.toml \
+  [--control /tmp/coolmaster-control.toml]
+./target/aarch64-apple-darwin/release/mqtt_ac \
+  --instance CoolMaster \
+  --broker localhost:1883 \
+  --coolmaster 127.0.0.1:10102
+```
+
+- **Units file (`--units`)**: TOML defining `ambient` (°C), `step_interval_secs`, `step_celsius`, and
+  `[[units]]` (`name`, `on`, `setpoint`, optional `room`, `mode`, `fan`, optional `filter`, `failure`,
+  `fahrenheit`). Room temperatures move slowly towards `setpoint` while on and towards `ambient` while
+  off. `emulator/tlv-units.toml` carries the TLV apartment's six units from `TLV.xdo` (`L7.001`–`L7.006`).
+- **Fault / outage injection (`--control <file>` or `--down`)**: an optional TOML file polled every
+  200 ms. Supports `down = true` (accept-then-close, cuts live connections), `refuse = ["temp L7.001"]`
+  (returns `ERROR: 1`), `[faults]` (`"L7.001" = "U4"`), and `omit = ["L7.002"]` (simulates power loss).
+  Removing the file restores normal operation.
+- **Safety & concurrency**: listens on `127.0.0.1` only, serves multiple concurrent TCP clients, and
+  enforces `--connection-cap` (default 1000) so a runaway reconnect loop cannot exhaust ephemeral ports.
+  The emulator and test suite share one protocol core in `src/emulator.rs`.
+
 ## Building and testing
 
 ```bash

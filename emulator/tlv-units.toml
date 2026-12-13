@@ -1,0 +1,64 @@
+# Real CoolMaster indoor units for the TLV apartment, extracted from the
+# legacy Premise backup (`~/Projects/Home/Premise_backup/TLV.xdo`,
+# `/Devices/Aircondition/TLV/L7.001`..`L7.006`).
+#
+# Room temperatures move slowly towards `setpoint` while `on = true`, and
+# towards `ambient` while `on = false`.
+
+ambient = 26.5
+step_interval_secs = 4.0
+step_celsius = 0.1
+
+[[units]]
+# Kitchen (TLV.xdo: AC_UnitKitchen)
+name = "L7.001"
+on = false
+setpoint = 23.0
+room = 25.4
+mode = "Cool"
+fan = "Med"
+
+[[units]]
+# Salon (TLV.xdo: AC_UnitSalon)
+name = "L7.002"
+on = true
+setpoint = 23.0
+room = 25.8
+mode = "Cool"
+fan = "Med"
+
+[[units]]
+# Study (TLV.xdo: AC_UnitStudy)
+name = "L7.003"
+on = true
+setpoint = 23.0
+room = 25.2
+mode = "Cool"
+fan = "Med"
+
+[[units]]
+# Parent Bedroom (TLV.xdo: AC_UnitBedRoom)
+name = "L7.004"
+on = true
+setpoint = 24.0
+room = 26.2
+mode = "Cool"
+fan = "Low"
+
+[[units]]
+# Guest Room (TLV.xdo: AC_Unit)
+name = "L7.005"
+on = false
+setpoint = 25.0
+room = 25.9
+mode = "Cool"
+fan = "Med"
+
+[[units]]
+# Parents Closet Room (TLV.xdo: AC_UnitCloset)
+name = "L7.006"
+on = false
+setpoint = 22.0
+room = 26.8
+mode = "Cool"
+fan = "Low"

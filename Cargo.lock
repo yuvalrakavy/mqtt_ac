@@ -593,8 +593,10 @@ version = "2.0.0"
 dependencies = [
  "mqtt-bridge-kit",
  "mqtt-test-broker",
+ "serde",
  "serde_json",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "wait-lint",

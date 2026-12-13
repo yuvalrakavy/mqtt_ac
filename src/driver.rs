@@ -674,9 +674,7 @@ impl DeviceDriver for Coolmaster {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../tests/support/coolmaster.rs"]
-mod test_coolmaster;
+use crate::emulator as test_coolmaster;
 
 #[cfg(test)]
 mod tests {

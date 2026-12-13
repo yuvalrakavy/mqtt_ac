@@ -271,7 +271,7 @@ async fn a_unit_in_failure_keeps_its_state_current() {
     let h = Harness::start_with("failure", quick(Some(Duration::from_millis(200)))).await;
     assert!(h.connected().await);
     assert!(h.state("L1.001").unwrap()["failure_code"].is_null());
-    h.coolmaster.change("L1.001", |unit| unit.failure = Some("U4"));
+    h.coolmaster.change("L1.001", |unit| unit.failure = Some("U4".to_owned()));
     assert!(
         h.eventually(BOUND, |h| h.state("L1.001").is_some_and(|s| s["failure_code"] == "U4")).await,
         "a unit in failure with an alphanumeric code was not published: {:?}",

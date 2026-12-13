@@ -11,6 +11,7 @@
 //! home system.
 
 pub mod driver;
+pub mod emulator;
 pub mod protocol;
 
 pub use driver::{info, Address, Coolmaster};
